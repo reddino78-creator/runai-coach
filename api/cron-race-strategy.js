@@ -175,7 +175,7 @@ function estimateImprovementByRaceDay(daysLeft, phase, completeness) {
 // ══════════════════════════════════════
 // ── Claude API 공통 호출 ──
 // Haiku 5.5: 생각(thinking) 블록이 먼저 올 수 있어 text 블록만 골라 읽음.
-// 토큰이 약 30% 더 들고 생각 분량도 max_tokens에 포함되므로 한도를 넉넉히 줌.
+// 토큰이 약 30% 더 들고 생각 분량도 max_tokens에 포함되므로 한도를 넉넉히 줌(실제 쓴 만큼만 과금).
 // effort: 일간·컨디션은 low, 계획을 짜는 주간·월간·레이스 전략은 medium.
 // 5.5 요청이 실패하면 기존 Haiku 4.5로 한 번 더 시도(분석이 멈추지 않게).
 async function askClaude(prompt, maxTokens, effort = 'low') {
@@ -191,14 +191,15 @@ async function askClaude(prompt, maxTokens, effort = 'low') {
     });
     const data = await res.json().catch(() => ({}));
     const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
-    if (!res.ok || !text || data.stop_reason === 'refusal') {
+    // max_tokens로 끊긴 답은 잘린 분석이므로 실패로 보고 다음 모델로 재시도
+    if (!res.ok || !text || data.stop_reason === 'refusal' || data.stop_reason === 'max_tokens') {
       console.error('Claude 응답 실패', body.model, res.status, data.error?.message || data.stop_reason);
       return null;
     }
     return text;
   };
   const messages = [{ role: 'user', content: prompt }];
-  return (await call({ model: 'claude-haiku-5-5', max_tokens: Math.round(maxTokens * (effort === 'low' ? 1.6 : 2.2)) + 400, output_config: { effort }, messages }))
+  return (await call({ model: 'claude-haiku-5-5', max_tokens: Math.round(maxTokens * 2) + (effort === 'low' ? 6000 : 10000), output_config: { effort }, messages }))
       ?? (await call({ model: 'claude-haiku-4-5-20251001', max_tokens: maxTokens, messages }));
 }
 
