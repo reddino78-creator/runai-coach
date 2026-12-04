@@ -574,7 +574,7 @@ async function fetchClubRuns(anchor = Date.now(), days = 45) {
   if (!url) return [];
   if (!clubRunsCache) {
     try {
-      const ctrl = new AbortController(); const tm = setTimeout(() => ctrl.abort(), 4000);
+      const ctrl = new AbortController(); const tm = setTimeout(() => ctrl.abort(), 10000);
       const r = await fetch(url, { signal: ctrl.signal }); clearTimeout(tm);
       const body = await r.text();
       clubRunsCache = r.ok ? parseCsv(body) : [];
@@ -2111,4 +2111,339 @@ const PR_EFFORTS = {
   'Marathon':      { key: 'pr_full', label: '풀코스' },
   'Half-Marathon': { key: 'pr_half', label: '하프코스' },
   '10K':           { key: 'pr_10k',  label: '10K' },
- 
+  '5K':            { key: 'pr_5k',   label: '5K' },
+};
+
+function prTimeToSec(t) {
+  if (!t || typeof t !== 'string') return Infinity;
+  const p = t.trim().split(':').map(Number);
+  if (p.some(isNaN)) return Infinity;
+  if (p.length === 3) return p[0] * 3600 + p[1] * 60 + p[2];
+  if (p.length === 2) return p[0] * 60 + p[1];
+  return Infinity;
+}
+
+function prSecToTime(s) {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = Math.round(s % 60);
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
+    : `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+async function checkAndUpdatePR(userId, activity, goal, accessToken, chatId) {
+  try {
+    if (!goal?.id) return;
+    // 실외 러닝만 (트레드밀 VirtualRun은 거리 정확도 문제로 제외)
+    const st = activity.sport_type || activity.type;
+    if (st !== 'Run' && st !== 'TrailRun') return;
+    if ((activity.distance || 0) < 4900) return;
+
+    // 요약 활동에는 best_efforts가 없으므로 상세 조회
+    let efforts = activity.best_efforts;
+    if (!Array.isArray(efforts)) {
+      const r = await fetch(`https://www.strava.com/api/v3/activities/${activity.id}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } });
+      const detail = await r.json();
+      efforts = Array.isArray(detail.best_efforts) ? detail.best_efforts : [];
+    }
+
+    const updates = {};
+    const improved = [];
+    const now = new Date().toISOString();
+    for (const e of efforts) {
+      const map = PR_EFFORTS[e.name];
+      if (!map || !e.elapsed_time) continue;
+      const current = prTimeToSec(goal[map.key]);
+      if (e.elapsed_time < current) {
+        const newTime = prSecToTime(e.elapsed_time);
+        updates[map.key] = newTime;
+        updates[`${map.key}_updated_at`] = now;
+        improved.push(`🏅 <b>${map.label}</b>: ${goal[map.key] || '-'} → <b>${newTime}</b>`);
+      }
+    }
+    if (improved.length === 0) return;
+
+    await sbPatch('goals', `id=eq.${goal.id}`, updates);
+    Object.assign(goal, updates); // 같은 동기화에서 다음 활동 비교 시 최신 PR 사용
+
+    if (chatId && process.env.TELEGRAM_BOT_TOKEN) {
+      const msg = `🎉 <b>개인 최고 기록(PB) 갱신!</b>\n─────────\n${improved.join('\n')}\n\n📅 ${activity.start_date_local?.slice(0, 10) || ''} · ${escapeTg(activity.name)}`;
+      await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, text: msg, parse_mode: 'HTML' })
+      });
+    }
+  } catch (e) {
+    console.error('PR check error:', e.message); // PR 실패가 동기화 전체를 막지 않도록
+  }
+}
+
+export default async function handler(req, res) {
+  const userId = req.query.user_id || req.body?.user_id;
+  const type = req.query.type || 'daily';
+
+  if (!userId) return res.status(400).json({ error: 'user_id required' });
+
+  // ── 인증 체크 ──
+  // 1. Cron/내부 호출: CRON_SECRET 또는 webhook 헤더
+  // 2. 브라우저 직접 호출: Supabase JWT 검증
+  const authHeader = req.headers.authorization || '';
+  const isInternalCall = authHeader === `Bearer ${process.env.CRON_SECRET}`;
+  const isWebhookCall = req.headers['x-strava-webhook'] === process.env.STRAVA_VERIFY_TOKEN;
+
+  if (!isInternalCall && !isWebhookCall) {
+    // JWT 검증
+    const token = authHeader.replace('Bearer ', '');
+    if (!token) return res.status(401).json({ error: 'Unauthorized' });
+
+    try {
+      const verifyRes = await fetch(`${process.env.SUPABASE_URL}/auth/v1/user`, {
+        headers: {
+          'apikey': process.env.SUPABASE_ANON_KEY,
+          'Authorization': `Bearer ${token}`
+        }
+      });
+      const userData = await verifyRes.json();
+
+      // JWT의 user_id와 요청 user_id 일치 여부 확인
+      if (!userData?.id || userData.id !== userId) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+    } catch (e) {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+  }
+
+  try {
+    const profiles = await sbGet('profiles', `id=eq.${userId}`);
+    const profile = profiles[0];
+    if (!profile?.strava_access_token) return res.status(400).json({ error: 'Strava not connected' });
+
+    const goals = await sbGet('goals', `user_id=eq.${userId}&order=created_at.desc&limit=1`);
+    const goal = goals[0];
+
+    // 약점 프로파일만 갱신 (웹앱 대시보드에서 호출, 텔레그램 발송 없음, Strava 호출 없음)
+    if (type === 'profile') {
+      const athleteProfile = await buildAthleteProfile(userId, goal, profile);
+      return res.json({ success: true, type: 'profile', profile: athleteProfile });
+    }
+
+    const accessToken = await refreshToken(profile, userId);
+
+    // 주간 분석 (목표 타입에 따라 분기)
+    if (type === 'weekly') {
+      // 주간 리포트 전에 약점 프로파일 갱신 → 이번 리포트부터 최신 약점 반영
+      try { await buildAthleteProfile(userId, goal, profile); }
+      catch (e) { console.error('Athlete profile error:', e.message); }
+      const isTri = goal?.goal_type === 'both' || goal?.goal_type === 'triathlon';
+      const analysis = isTri
+        ? await analyzeWeeklyTriathlon(userId, goal, accessToken)
+        : await analyzeWeekly(userId, goal, accessToken);
+      await sbUpsert('reports', { user_id: userId, type: 'weekly', content: analysis }, 'user_id,type');
+      const title = isTri ? '🏊🚴🏃 <b>트라이애슬론 주간 리포트</b>' : '📅 <b>주간 훈련 리포트</b>';
+      await sendTelegram(profile.telegram_chat_id, title, analysis);
+      return res.json({ success: true, type: 'weekly' });
+    }
+
+    // 월간 분석
+    if (type === 'monthly') {
+      const analysis = await analyzeMonthly(userId, goal, accessToken);
+      await sbUpsert('reports', { user_id: userId, type: 'monthly', content: analysis }, 'user_id,type');
+      await sendTelegram(profile.telegram_chat_id, '📊 <b>월간 훈련 리포트</b>', analysis);
+      return res.json({ success: true, type: 'monthly' });
+    }
+
+    // 일일 분석
+    const activityId = req.query.activity_id;
+    let activities = [];
+
+    if (activityId) {
+      const actRes = await fetch(
+        `https://www.strava.com/api/v3/activities/${activityId}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      const act = await actRes.json();
+      if (act.id) activities = [act];
+    } else {
+      const after = Math.floor(Date.now() / 1000) - 7 * 24 * 60 * 60;
+      const r = await fetch(
+        `https://www.strava.com/api/v3/athlete/activities?after=${after}&per_page=20`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+      activities = await r.json();
+    }
+
+    if (!Array.isArray(activities) || activities.length === 0) {
+      return res.json({ message: 'No new activities', synced: 0 });
+    }
+
+    const recentSaved = await sbGet('activities', `user_id=eq.${userId}&order=start_date.desc&limit=7`);
+    const targetPace = goalPaceStr(goal);
+    const isTri = goal?.goal_type === 'both' || goal?.goal_type === 'triathlon';
+
+    // A1+S3: 일일 분석에 필요한 데이터 사전 로드
+    const dailyCoachingNote = await fetchCoachingNote(userId, 'daily');
+    const basics = await buildCoachBasics(userId, goal);  // 현재 실력 기준 페이스·심박·주간 목표·최근 기록 (DB)
+    const dailyAthleteNote = basics.athleteNote;
+
+    let newCount = 0;
+
+    if (isTri) {
+      // 트라이애슬론: 같은 날 활동 묶어서 분석
+      const todayGroups = groupActivitiesByDay(activities);
+
+      for (const [day, dayActs] of Object.entries(todayGroups)) {
+        // 이미 저장된 활동 필터
+        const newDayActs = [];
+        for (const activity of dayActs) {
+          const existing = await sbGet('activities', `strava_id=eq.${activity.id}&user_id=eq.${userId}`);
+          if (existing.length > 0) continue;
+          newDayActs.push(activity);
+          await checkAndUpdatePR(userId, activity, goal, accessToken, profile.telegram_chat_id);
+        }
+        if (newDayActs.length === 0) continue;
+
+        // 각 활동 저장
+        for (const activity of newDayActs) {
+          const sportType = getSportType(activity);
+          const weekStart = getWeekStart(activity.start_date);
+          const adjustedPace = sportType === '트레일런'
+            ? calcAdjustedPace(activity.moving_time, activity.distance, activity.total_elevation_gain)
+            : null;
+          const details = await fetchActivityDetails(activity.id, accessToken);
+          // 랩까지 보고 분류 (인터벌·언덕 반복은 전체 평균으로는 이지런처럼 보임)
+          const workoutType = classifyWorkout(activity, basics.refPaceStr, sportType, basics.zones, details.laps);
+          const hrData = details.streams?.heartrate?.data || [];
+          const cadData = details.streams?.cadence?.data || [];
+          const avgHR = hrData.length > 0 ? Math.round(hrData.reduce((s, v) => s + v, 0) / hrData.length) : null;
+          const avgCad = cadData.length > 0 ? Math.round(cadData.reduce((s, v) => s + v, 0) / cadData.length * 2) : null;
+
+          await sbPost('activities', {
+            user_id: userId,
+            strava_id: String(activity.id),
+            name: activity.name,
+            type: activity.type,
+            sport_type: sportType,
+            workout_type: workoutType,
+            week_start: weekStart,
+            distance: activity.distance,
+            moving_time: activity.moving_time,
+            average_speed: activity.average_speed,
+            calories: activity.calories || null,
+            start_date: activity.start_date,
+            total_elevation_gain: activity.total_elevation_gain || 0,
+            avg_heartrate: avgHR,
+            max_heartrate: activity.max_heartrate || null,
+            avg_cadence: avgCad,
+            adjusted_pace: adjustedPace,
+            laps: details.laps.length > 0 ? JSON.stringify(details.laps) : null,
+            analysis: null // 묶음 분석으로 대체
+          });
+        }
+
+        // 당일 전체 활동 묶어서 분석
+        const allDayActs = [...newDayActs]; // 새 활동들
+        const analysis = await analyzeTriathlonDaily(allDayActs, goal, recentSaved.slice(0, 6), dailyAthleteNote, basics);
+
+        // 분석 결과를 첫 번째 활동에만 저장
+        const firstAct = newDayActs[0];
+        await sbPatch('activities', `strava_id=eq.${firstAct.id}&user_id=eq.${userId}`, { analysis });
+
+        // 텔레그램 발송
+        const sports = [...new Set(allDayActs.map(a => getSportType(a)))];
+        const sportIcons = sports.map(s => s === '수영' ? '🏊' : s === '자전거' ? '🚴' : '🏃').join('');
+        const totalKm = (allDayActs.reduce((s, a) => s + a.distance, 0) / 1000).toFixed(1);
+        const totalMins = Math.floor(allDayActs.reduce((s, a) => s + a.moving_time, 0) / 60);
+        const isBrick = sports.includes('자전거') && sports.includes('러닝');
+
+        const title = `${sportIcons} <b>${isBrick ? '벽돌훈련' : '복합훈련'}</b>\n📏 총 ${totalKm}km | ⏱ ${Math.floor(totalMins/60)}시간 ${totalMins%60}분`;
+        await sendTelegram(profile.telegram_chat_id, title, analysis);
+        newCount += newDayActs.length;
+      }
+
+    } else {
+      // 마라톤: 개별 활동 분석
+      for (const activity of activities) {
+        const existing = await sbGet('activities', `strava_id=eq.${activity.id}&user_id=eq.${userId}`);
+        if (existing.length > 0) continue;
+
+        await checkAndUpdatePR(userId, activity, goal, accessToken, profile.telegram_chat_id);
+
+        const sportType = getSportType(activity);
+        const weekStart = getWeekStart(activity.start_date);
+        const adjustedPace = sportType === '트레일런'
+          ? calcAdjustedPace(activity.moving_time, activity.distance, activity.total_elevation_gain)
+          : null;
+
+        const details = await fetchActivityDetails(activity.id, accessToken);
+        const workoutType = classifyWorkout(activity, basics.refPaceStr, sportType, basics.zones, details.laps);
+        const phases = analyzePhases(details.laps);
+
+        const hrData = details.streams?.heartrate?.data || [];
+        const cadData = details.streams?.cadence?.data || [];
+        const avgHR = hrData.length > 0 ? Math.round(hrData.reduce((s, v) => s + v, 0) / hrData.length) : null;
+        const avgCad = cadData.length > 0 ? Math.round(cadData.reduce((s, v) => s + v, 0) / cadData.length * 2) : null;
+
+        // 날씨 + 컨디션
+        const weather = await fetchWeather(
+          activity.start_latlng?.[0],
+          activity.start_latlng?.[1],
+          activity.start_date
+        );
+        const condition = await fetchUserCondition(userId, activity.start_date);
+
+        const analysis = await analyzeDailyActivity(
+          activity, goal, basics,
+          workoutType, sportType, phases, details, weather, condition,
+          dailyCoachingNote
+        );
+
+        // A1: 일일 코칭 노트 저장 (활동일 기준 주)
+        const ctx = getDateContext(utcMs(activity.start_date));
+        await saveCoachingNote(userId, 'daily', ctx.weekStart, analysis);
+
+        const km = (activity.distance / 1000).toFixed(1);
+        const pace = calcPace(activity.moving_time, activity.distance);
+
+        await sbPost('activities', {
+          user_id: userId,
+          strava_id: String(activity.id),
+          name: activity.name,
+          type: activity.type,
+          sport_type: sportType,
+          workout_type: workoutType,
+          week_start: weekStart,
+          distance: activity.distance,
+          moving_time: activity.moving_time,
+          average_speed: activity.average_speed,
+          calories: activity.calories || null,
+          start_date: activity.start_date,
+          total_elevation_gain: activity.total_elevation_gain || 0,
+          avg_heartrate: avgHR,
+          max_heartrate: activity.max_heartrate || null,
+          avg_cadence: avgCad,
+          adjusted_pace: adjustedPace,
+          laps: details.laps.length > 0 ? JSON.stringify(details.laps) : null,
+          warmup_km: phases ? parseFloat(phases.warmupKm) : null,
+          main_km: phases ? parseFloat(phases.mainKm) : null,
+          cooldown_km: phases ? parseFloat(phases.cooldownKm) : null,
+          analysis
+        });
+
+        const sportIcon = sportType === '트레일런' ? '🏔️' : sportType === '자전거' ? '🚴' : sportType === '수영' ? '🏊' : '🏃';
+        const title = `${sportIcon} <b>${escapeTg(activity.name)}</b> [${workoutType}]\n📏 ${km}km | ⚡ ${pace}/km${adjustedPace ? ` (환산 ${adjustedPace}/km)` : ''}${avgHR ? ` | ❤️ ${avgHR}bpm` : ''}`;
+        await sendTelegram(profile.telegram_chat_id, title, analysis);
+        newCount++;
+      }
+    }
+
+    res.json({ success: true, synced: newCount });
+
+  } catch (error) {
+    console.error('Sync error:', error);
+    res.status(500).json({ error: error.message });
+  }
+}
