@@ -533,7 +533,8 @@ const RUN_LABELS = ['이지런', 'LSD', '롱런', '페이스주', '템포런', '
 // 언덕: O/Y/있음 또는 누적 상승 m(예: 150). 비워도 코스·메모에 '업힐·언덕·오르막'이 있으면 언덕 코스로 봄  — 헤더 이름으로 찾으므로 열 순서는 자유
 // 일요 LSD는 시간 기준(예: 2:00, 2시간, 120분). 거리는 비워도 됨 → 개인 LSD 페이스로 예상 거리 환산
 // CLUB_RUNS_CSV_URL 이 없거나 읽기에 실패하면 빈 목록 → 기존 규칙(일요일 일산호수 LSD)대로 동작
-let clubRunsCache = null;
+// 서버 인스턴스가 재사용되면 모듈 변수가 남으므로 10분 지나면 다시 읽음
+let clubRunsCache = null, clubRunsAt = 0;
 function parseCsv(text) {
   const rows = []; let row = [], cell = '', q = false;
   for (let i = 0; i < text.length; i++) {
@@ -572,20 +573,21 @@ function parseSheetDate(v, anchor) {
 async function fetchClubRuns(anchor = Date.now(), days = 45) {
   const url = process.env.CLUB_RUNS_CSV_URL;
   if (!url) return [];
-  if (!clubRunsCache) {
+  if (!clubRunsCache || Date.now() - clubRunsAt > 10 * 60000) {
+    clubRunsAt = Date.now();
     try {
       const ctrl = new AbortController(); const tm = setTimeout(() => ctrl.abort(), 10000);
       const r = await fetch(url, { signal: ctrl.signal }); clearTimeout(tm);
       const body = await r.text();
       clubRunsCache = r.ok ? parseCsv(body) : [];
-      const hasHeader = clubRunsCache[0]?.some(h => h.includes('날짜'));
+      const hasHeader = clubRunsCache[0]?.some(h => /날짜|날자|일자/.test(h));
       console.log(`정모 일정 시트: HTTP ${r.status}, ${clubRunsCache.length}행, 제목줄 ${hasHeader ? '확인' : '없음 → ' + body.slice(0, 80).replace(/\s+/g, ' ')}`);
     } catch (e) { console.error('정모 일정 읽기 실패', e.message); clubRunsCache = []; }
   }
   const [head, ...body] = clubRunsCache;
   if (!head) return [];
   const col = (k) => head.findIndex(h => h.includes(k));
-  const ci = { date: col('날짜'), type: col('종류'), min: col('시간'), km: col('거리'), hill: col('언덕'), course: col('코스'), memo: col('메모') };
+  const ci = { date: [col('날짜'), col('날자'), col('일자')].find(i => i >= 0) ?? -1, type: col('종류'), min: col('시간'), km: col('거리'), hill: col('언덕'), course: col('코스'), memo: col('메모') };
   if (ci.date < 0) return [];
   const today = ymd(new Date(anchor));
   const until = ymd(new Date(anchor + days * 86400000));
